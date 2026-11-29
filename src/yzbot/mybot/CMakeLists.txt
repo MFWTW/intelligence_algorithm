@@ -46,6 +46,7 @@ install(PROGRAMS
   # It is installed because the executor resolves it as a sibling module, and
   # under --symlink-install that only works if the install rule exists.
   scripts/obstacle_yield.py
+  scripts/yield_retreat.py
   scripts/reset_dds_cache.sh
   scripts/rtf_probe.py
   # Re-stamps /scan with the current sim time so the Nav2 costmaps can raytrace

@@ -2,6 +2,7 @@
 # Run one competition round end to end and keep every artefact in <out_dir>.
 #
 #   tools/run_round.sh <mapping_rule> <out_dir>
+#   ROUND_GUI=1 ROUND_KEEP_STACK=1 tools/run_round.sh <mapping_rule> <out_dir>
 #
 # Steps: write mapping_rule -> clean leftovers -> start the stack detached ->
 # wait for "系统就绪" -> start tools/round_recorder.py -> publish
@@ -74,7 +75,9 @@ export ROS_LOG_DIR="$OUT/roslog"
 mkdir -p "$ROS_HOME" "$ROS_LOG_DIR"
 
 say "launching"
-setsid bash -c 'exec ros2 run mybot start_competition.sh' \
+LAUNCH_OPTIONS=()
+[ "${ROUND_GUI:-0}" = 1 ] && LAUNCH_OPTIONS+=(--gui)
+setsid bash -c 'exec ros2 run mybot start_competition.sh "$@"' bash "${LAUNCH_OPTIONS[@]}" \
     > "$OUT/stack.log" 2>&1 &
 STACK_PID=$!
 say "stack pid=$STACK_PID"
@@ -257,6 +260,10 @@ fi
 sleep 12
 
 # ------------------------------------------------------------- 7. stop
+if [ "${ROUND_KEEP_STACK:-0}" = 1 ]; then
+    say "keeping stack and Gazebo running for inspection (pid $STACK_PID)"
+    echo "$STACK_PID" > "$OUT/kept_stack.pid"
+else
 say "stopping stack (SIGINT to process group $STACK_PID)"
 kill -INT -"$STACK_PID" 2>/dev/null
 for _ in $(seq 1 30); do
@@ -274,11 +281,16 @@ if pgrep -f "$PATTERN" >/dev/null 2>&1; then
     pkill -9 -f 'task_state_machin[e]' 2>/dev/null
     pkill -9 -f 'task_parse[r]' 2>/dev/null
 fi
+fi
 for pid in "$REC_PID" "$PROBE_PID" "$WATCH_PID"; do
     [ -n "$pid" ] && kill -INT "$pid" 2>/dev/null && wait "$pid" 2>/dev/null || true
 done
-pgrep -a -f "$PATTERN" | grep -v start_competition > "$OUT/leftovers_after.txt" || true
-say "leftovers after: $(wc -l < "$OUT/leftovers_after.txt")"
+if [ "${ROUND_KEEP_STACK:-0}" = 1 ]; then
+    pgrep -a -f "$PATTERN" | grep -v start_competition > "$OUT/kept_processes.txt" || true
+else
+    pgrep -a -f "$PATTERN" | grep -v start_competition > "$OUT/leftovers_after.txt" || true
+    say "leftovers after: $(wc -l < "$OUT/leftovers_after.txt")"
+fi
 
 # ------------------------------------------------------------ 8. summary
 say "TIMING lines: $(grep -c 'TIMING ' "$OUT/stack.log" || true)   resident goals: $(grep -c 'Resident goal' "$OUT/stack.log" || true)   exec results: $(grep -c 'Executor result' "$OUT/stack.log" || true)   YIELD: $(grep -cE 'YIELD (go|cap|arc|stop)' "$OUT/stack.log" || true)"

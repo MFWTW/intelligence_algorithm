@@ -378,8 +378,10 @@ velocity_smoother:
     - -0.8
     - 0.0
     - -2.0
+    # Gentler linear starts: 0 -> 1.5 m/s takes 2.5 s rather than 0.6 s.
+    # Keep braking and angular limits unchanged for the rule 1/2/3 trial.
     max_accel:
-    - 2.5
+    - 0.6
     - 0.0
     - 3.2
     max_decel:

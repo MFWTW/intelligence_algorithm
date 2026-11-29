@@ -7,7 +7,10 @@ fixed_joint_pick_place:
     # "stale scan" every tick - silently, for a complete round (2026-10-13).
     # It also stamps its NavigateToPose goals from this clock.
     use_sim_time: true
-    # Predictive yielding to the patrol boxes is ON for the competition profile
+    # Yielding to the patrol boxes is ON for the competition profile.
+    # Current executor defaults: radius 1.6 m, front +/-30 deg -> stop,
+    # sides 30 < |bearing| <= 120 deg -> cruise; no inner 1 m path check.
+    # The predictive/arc settings below apply when yield_simple_radius_m=0.
     # (decided by the operator 2026-10-13, after the layer was made to work):
     # without it the base drives until RPP refuses, ends up 0.36 m from a
     # kinematic box that never yields, and gets flung
@@ -15,6 +18,13 @@ fixed_joint_pick_place:
     # Verified 2026-10-13 in run_logs/yield_diag_denoised_20261013-181609:
     # 39 decisions, 28 of them within 0.35 m of a real mover.
     enable_obstacle_yield: true
+    # A front-sector mover within 0.30 m may trigger one verified 0.40 m
+    # perpendicular reverse. Velocity comes from timestamped footprint frames.
+    yield_close_retreat_enabled: true
+    yield_close_retreat_trigger_m: 0.30
+    yield_close_retreat_distance_m: 0.40
+    yield_close_retreat_speed_mps: 0.12
+    yield_close_retreat_timeout_sec: 8.0
     # Pinned here on purpose: this profile is the deployment contract, so a
     # change to a script default must not silently retune a scored round.
     yield_clear_margin_sec: 0.3

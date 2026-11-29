@@ -20,8 +20,8 @@ cls = next(n for n in tree.body if isinstance(n, ast.ClassDef)
            and n.name == 'FixedJointPickPlace')
 names = {'_yield_step', '_yield_trace_capture', '_yield_trace_emit',
          '_tick_yield', '_yield_episode_elapsed', '_update_yield_episode',
-         '_recent_yield_path', '_fresh_yield_path_cloud', '_yield_cloud_near',
-         '_yield_close_path_clearance', '_yield_path_clearance_at_cloud',
+         '_recent_yield_path', '_fresh_yield_path_cloud',
+         '_yield_path_clearance_at_cloud',
          '_mover_cloud_box'}
 methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
 trace_functions = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))
@@ -84,22 +84,15 @@ class TraceTests(unittest.TestCase):
         node._yield_watch_last = 0.0
         return node
 
-    def close_node(self):
+    def sector_node(self):
         node = self.node(None)
         node._yield_config = obstacle_yield.YieldConfig(
-            simple_radius_m=1.8, simple_radius_commit_m=1.0, hold_release_margin_m=0.12)
+            simple_radius_m=1.6, simple_radius_fov_deg=60.0,
+            simple_side_angle_deg=120.0, clear_hold_sec=0.5)
         params = {'yield_path_release_enabled': False, 'empty_robot_radius_m': 0.32,
-                  'yield_mover_cloud_timeout_sec': 0.35}
+                  'yield_mover_cloud_timeout_sec': 0.35, 'yield_mover_cloud_stage': True}
         node.get_parameter = lambda name: SimpleNamespace(value=params.get(name, 0.0))
-        node._yield_path_goal = (3.0, 0.0)
-        node._yield_path_sample = (time.monotonic(), 'map', [(0.0, 0.0), (3.0, 0.0)])
-        node._yield_release_path = None
-        node._clock_seconds = lambda: 10.0
-        transform = SimpleNamespace(
-            translation=SimpleNamespace(x=0.0, y=0.0),
-            rotation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0))
-        node._recovery_tf = SimpleNamespace(
-            lookup_transform=lambda *args: SimpleNamespace(transform=transform))
+        node._yield_path_sample = node._yield_release_path = None
         return node
 
     def set_cloud(self, node, y, *, x=0.4, stamp_sec=10, stamp_nsec=0, wall_age=0.0):
@@ -107,77 +100,79 @@ class TraceTests(unittest.TestCase):
                                      SimpleNamespace(sec=stamp_sec, nanosec=stamp_nsec),
                                      [(x, y)])
 
-    def test_active_nav_blocks_oblique_mover_within_its_motion_envelope(self):
-        node = self.close_node()
-        # Outside the old cone, but less than 1 m from the origin. A static
-        # 0.70 m clearance would pass; plausible motion consumes 0.30 m.
-        self.set_cloud(node, 0.70)
+    def test_side_traffic_inside_one_metre_needs_no_path_to_pass(self):
+        node = self.sector_node()
+        for x, y in [(0.4, 0.7), (0.4, -0.7), (-0.2, 0.6), (-0.2, -0.6)]:
+            with self.subTest(x=x, y=y):
+                self.set_cloud(node, y, x=x)
+                for distance in (3.0, None):
+                    decision = node._yield_step(distance)[0]
+                    self.assertEqual(decision.action, obstacle_yield.ACTION_GO)
+                    self.assertEqual(decision.reason, obstacle_yield.REASON_SIDE_PASS)
+
+    def test_front_obstacle_stops_without_a_path_even_when_very_close(self):
+        node = self.sector_node()
+        for x in (0.2, 0.99, 1.0, 1.01, 1.6):
+            with self.subTest(x=x):
+                self.set_cloud(node, 0.0, x=x)
+                self.assertTrue(node._yield_step(3.0)[0].holds)
+
+    def test_all_footprints_override_a_nearer_confirmed_side_track(self):
+        node = self.sector_node()
+        node._yield_tracker.nearest = lambda *a, **k: {
+            'base_x': 0.2, 'base_y': 0.6, 'world_speed': 0.2,
+            'x': 0.2, 'y': 0.6, 'rel_vx': 0.0, 'rel_vy': 0.2, 'vx': 0.0, 'vy': 0.2}
+        self.set_cloud(node, 0.6, x=0.2)
+        t, stamp, points = node._mover_release_cloud
+        node._mover_release_cloud = (t, stamp, [*points, (1.5, 0.0)])
         decision = node._yield_step(3.0)[0]
         self.assertTrue(decision.holds)
-        self.assertIn('predicted near-path clearance', decision.detail)
-        self.set_cloud(node, 0.80)
-        self.assertFalse(node._yield_step(3.0)[0].holds)
-        self.set_cloud(node, 0.80, stamp_sec=9, stamp_nsec=700_000_000)
-        self.assertTrue(node._yield_step(3.0)[0].holds)
+        self.assertIn('1.50 m', decision.detail)
 
-    def test_close_path_missing_stale_or_wrong_goal_and_recovery_are_not_clear(self):
-        node = self.close_node()
-        self.set_cloud(node, 0.80)
-        self.assertTrue(node._yield_step(None)[0].holds)  # no Nav2 path for recovery
-        good = node._yield_path_sample
-        for sample in [None, (good[0] - 3.0, *good[1:]),
-                       (*good[:2], [(0, 0), (5, 0)])]:
-            with self.subTest(sample=sample):
-                node._yield_path_sample = sample
-                self.assertTrue(node._yield_step(3.0)[0].holds)
-        node._yield_path_sample = good
-        self.set_cloud(node, 0.80, wall_age=0.5)
-        self.assertTrue(node._yield_step(3.0)[0].holds)
-        self.set_cloud(node, 0.80)
-
-        def no_transform(*args):
-            raise LookupError
-
-        node._recovery_tf.lookup_transform = no_transform
-        self.assertTrue(node._yield_step(3.0)[0].holds)
-
-    def test_path_hold_cannot_release_on_obstacle_data_loss(self):
-        node = self.close_node()
-        self.set_cloud(node, 0.60)
-        self.assertTrue(node._yield_step(3.0)[0].holds)
-        node._yield_pause_active = True
-        node._yield_release_path = node._yield_path_sample[1:]
-        node._yield_path_sample = None  # frozen route only while paused
+    def test_losing_footprint_data_during_a_hold_is_not_a_release(self):
+        node = self.sector_node()
+        node._yield_latched = node._yield_pause_active = True
+        node._yield_wait_since = time.monotonic()
         node._mover_release_cloud = None
         self.assertTrue(node._yield_step(3.0)[0].holds)
-        self.set_cloud(node, 0.82)
+        self.set_cloud(node, 0.0, x=0.5, wall_age=0.5)
+        self.assertTrue(node._yield_step(3.0)[0].holds)
+        self.set_cloud(node, 0.6, x=0.2)
         self.assertFalse(node._yield_step(3.0)[0].holds)
 
-    def test_unconfirmed_lidar_track_neither_holds_nor_checks_path(self):
-        node = self.close_node()
-        node._yield_path_sample = None
+    def test_side_pass_clears_hold_cap_after_half_second_and_keeps_slow_zones(self):
+        from unittest.mock import patch
+        node = self.sector_node()
+        node._yield_latched = node._yield_pause_active = True
+        node._yield_wait_since = 90.0
+        with patch.object(time, 'monotonic', return_value=100.0) as clock:
+            self.set_cloud(node, 0.6, x=0.2)
+            node._tick_yield(3.0)
+            self.assertTrue(node._yield_decision.holds)
+            self.assertEqual(node.outputs[-1][0], 0.001)
+            clock.return_value = 100.6
+            self.set_cloud(node, 0.6, x=0.2)
+            node._tick_yield(3.0)
+            self.assertFalse(node._yield_decision.holds)
+            self.assertEqual(node._yield_decision.reason, obstacle_yield.REASON_SIDE_PASS)
+            self.assertEqual(node.outputs[-1][0], 0.0)  # restore controller cruise
+            node._slow_zone_limit = lambda: 0.4
+            clock.return_value = 100.8
+            self.set_cloud(node, 0.6, x=0.2)
+            node._tick_yield(3.0)
+            self.assertEqual(node.outputs[-1][0], 0.4)
+
+    def test_unconfirmed_lidar_track_does_not_create_a_stop(self):
+        node = self.sector_node()
         node._yield_tracker.nearest = lambda *a, **k: {
             'base_x': 0.6, 'base_y': 0.0, 'world_speed': 0.5}
-        node._yield_close_path_clearance = lambda *a: self.fail('unconfirmed mover checked')
         for x, wall_age, stamp_sec in [(3.0, 0.0, 10), (0.6, 0.5, 10), (0.6, 0.0, 9)]:
             with self.subTest(x=x, wall_age=wall_age, stamp_sec=stamp_sec):
                 self.set_cloud(node, 0.0, x=x, wall_age=wall_age, stamp_sec=stamp_sec)
-                decision = node._yield_step(3.0)[0]
-                self.assertEqual(decision.action, obstacle_yield.ACTION_GO)
-                self.assertFalse(node._yield_close_path_hold)
-        node._mover_release_cloud = None
-        self.assertEqual(node._yield_step(3.0)[0].action, obstacle_yield.ACTION_GO)
-
-    def test_confirmed_track_keeps_outer_cone_hold(self):
-        node = self.close_node()
-        node._yield_tracker.nearest = lambda *a, **k: {
-            'base_x': 1.4, 'base_y': 0.0, 'world_speed': 0.2,
-            'x': 1.4, 'y': 0.0, 'rel_vx': -0.2, 'rel_vy': 0.0, 'vx': -0.2, 'vy': 0.0}
-        self.set_cloud(node, 0.0, x=1.4)
-        self.assertTrue(node._yield_step(3.0)[0].holds)
+                self.assertEqual(node._yield_step(3.0)[0].action, obstacle_yield.ACTION_GO)
 
     def test_other_hold_keeps_opt_in_release_check(self):
-        node = self.close_node()
+        node = self.sector_node()
         params = {'yield_path_release_enabled': True, 'empty_robot_radius_m': 0.32}
         node.get_parameter = lambda name: SimpleNamespace(value=params.get(name, 0.0))
         node._yield_path_release_clearance = lambda _: self.fail('checked outside actual hold')

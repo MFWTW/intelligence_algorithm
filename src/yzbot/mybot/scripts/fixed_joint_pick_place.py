@@ -60,6 +60,7 @@ from tf2_ros import Buffer, TransformException, TransformListener
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 import obstacle_yield
+import yield_retreat
 
 
 ARM_JOINTS = [
@@ -975,23 +976,20 @@ class FixedJointPickPlace(Node):
         self.declare_parameter('yield_obstacle_half_width_m', 0.11)
         self.declare_parameter('yield_detection_range_m', 2.5)
         self.declare_parameter('yield_track_range_m', 4.0)
-        # The whole mover policy: one circle around the base centre. Inside it
-        # the base waits, outside it the base drives on. 0.0 restores the old
-        # band/prediction/arc policy (kept for comparison, not for races).
-        self.declare_parameter('yield_simple_radius_m', 1.8)
-        # Only the half of that circle in front of the base is a reason to wait:
-        # a box behind cannot be driven into. False restores the literal circle.
+        # Front traffic stops the base; side traffic permits cruise. Both
+        # sectors use this radius. Zero restores the old prediction policy.
+        self.declare_parameter('yield_simple_radius_m', 1.6)
+        # False restores the full-circle stop mode.
         self.declare_parameter('yield_simple_front_only', True)
-        # Width of the cone ahead that counts as "in the way": +/-50 deg (100
-        # total). A box grazing the rim of the half circle no longer stops the
-        # base, while the 50-60 deg corner that cost one 1.1 cm overlap at +/-45
-        # is still covered (2026-11-25). 180 restores the whole front half.
-        self.declare_parameter('yield_simple_fov_deg', 100.0)
-        # Inside this radius require verified near-path clearance, even for a
-        # mover to the side of the forward cone. Keep the existing ROS key.
-        self.declare_parameter('yield_simple_commit_m', 1.0)
-        # Optional path check for other simple-radius holds. The close-path
-        # check above does not depend on this flag.
+        # Stop within +/-30 degrees; pass for 30 < |bearing| <= 120 degrees.
+        self.declare_parameter('yield_simple_fov_deg', 60.0)
+        self.declare_parameter('yield_simple_side_angle_deg', 120.0)
+        self.declare_parameter('yield_close_retreat_enabled', True)
+        self.declare_parameter('yield_close_retreat_trigger_m', 0.30)
+        self.declare_parameter('yield_close_retreat_distance_m', 0.40)
+        self.declare_parameter('yield_close_retreat_speed_mps', 0.12)
+        self.declare_parameter('yield_close_retreat_timeout_sec', 8.0)
+        # Optional release-path experiment, separate from the sector policy.
         self.declare_parameter('yield_path_release_enabled', False)
         self.declare_parameter('yield_cap_range_m', 1.8)
         self.declare_parameter('yield_stop_range_m', 1.2)
@@ -1401,10 +1399,13 @@ class FixedJointPickPlace(Node):
             self._patrols_callback, patrols_qos
         )
         self._mover_release_cloud = None
+        self._close_retreat_tracker = (
+            yield_retreat.MotionTracker() if bool(self.get_parameter(
+                'yield_close_retreat_enabled').value) else None)
+        self._close_retreat_used = set()
         self._yield_path_sample = None
         self._yield_path_goal = None
         self._yield_release_path = None
-        self._yield_close_path_hold = False
         self.create_subscription(Path, '/plan', self._yield_path_callback, 1)
         self.create_subscription(
             PointCloud2, str(self.get_parameter('mover_cloud_topic').value),
@@ -1428,8 +1429,8 @@ class FixedJointPickPlace(Node):
                 self.get_parameter('yield_simple_front_only').value),
             simple_radius_fov_deg=float(
                 self.get_parameter('yield_simple_fov_deg').value),
-            simple_radius_commit_m=float(
-                self.get_parameter('yield_simple_commit_m').value),
+            simple_side_angle_deg=float(
+                self.get_parameter('yield_simple_side_angle_deg').value),
             cap_range_m=float(self.get_parameter('yield_cap_range_m').value),
             stop_range_m=float(self.get_parameter('yield_stop_range_m').value),
             cap_speed_mps=float(
@@ -3407,6 +3408,12 @@ class FixedJointPickPlace(Node):
                 if (self._yield_decision.holds and
                         self._yield_decision.reason == obstacle_yield.REASON_WAIT_EXPIRED):
                     break
+                # Only this stock hold owns a cancelled Nav2 goal. The retained
+                # goal/gated experiment must not run manual retreat commands.
+                if (self._yield_decision.holds
+                        and getattr(self, '_close_retreat_tracker', None) is not None
+                        and self._try_close_retreat(label, hold_deadline)):
+                    self._tick_yield(self._cached_planar_distance_to_point(x, y))
                 # Standing still inside an inscribed band is a deadlock, not a
                 # hold: RPP cannot leave it (allow_reversing is false) and no
                 # Nav2 recovery can run on a cancelled goal. Retry after the
@@ -5944,34 +5951,172 @@ class FixedJointPickPlace(Node):
         base_route = [(tr.x + c*x - s*y, tr.y + s*x + c*y) for x, y in route]
         return obstacle_yield.near_path_clearance(base_route, footprint)
 
-    def _yield_close_path_clearance(self, now, cloud, paused, navigating):
+    def _close_retreat_cloud(self):
+        """Fresh footprint and its timestamp-matched odom pose."""
+        cloud = self._fresh_yield_path_cloud(time.monotonic())
         if cloud is None:
             return None
-        _, stamp, _ = cloud
-        if paused:
-            # A matching plan can still arrive while cancel is being acked.
-            if self._yield_release_path is None:
-                self._yield_release_path = self._recent_yield_path(now, self._yield_path_goal)
-            path = self._yield_release_path
-        elif navigating:
-            path = self._recent_yield_path(now, self._yield_path_goal)
-        else:
-            path = None
-        clearance = self._yield_path_clearance_at_cloud(path, cloud)
-        if clearance is None:
+        try:
+            tf = self._recovery_tf.lookup_transform(
+                'odom', 'base_link', Time.from_msg(cloud[1]))
+        except TransformException:
             return None
-        # Bound the next half-second of motion in ANY direction, not just along
-        # the box's current heading. This covers diagonal entry and patrol
-        # reversals without guessing a velocity for unmatched cloud points.
-        age = self._clock_seconds() - stamp.sec - 1e-9 * stamp.nanosec
-        if not -0.5 <= age <= 0.5:
+        tr, q = tf.transform.translation, tf.transform.rotation
+        if (not self._recovery_stamp_fresh(tf, 0.5)
+                or not all(math.isfinite(v) for v in (tr.x, tr.y, q.x, q.y, q.z, q.w))
+                or not 0.99 <= q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w <= 1.01):
             return None
-        speed_bound = max(0.20, self._yield_config.max_mover_speed_mps)
-        return clearance - speed_bound * (0.5 + max(0.0, age))
+        pose = (tr.x, tr.y, math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z)))
+        stamp = cloud[1].sec + 1e-9*cloud[1].nanosec
+        return cloud, pose, stamp
 
-    @staticmethod
-    def _yield_cloud_near(cloud, radius):
-        return cloud is not None and any(math.hypot(x, y) <= radius for x, y in cloud[2])
+    def _close_retreat_clear(self, pose, plan, motion, speed):
+        """Verify the entire remaining turn/reverse against maps, scan and movers."""
+        from types import SimpleNamespace
+        context = self._close_retreat_cloud()
+        if context is None:
+            return False
+        cloud, cloud_pose, stamp = context
+        c, s = math.cos(cloud_pose[2]), math.sin(cloud_pose[2])
+        points = [(cloud_pose[0]+c*x-s*y, cloud_pose[1]+s*x+c*y)
+                  for x, y in cloud[2]]
+        trajectory = yield_retreat.samples(pose, plan, speed)
+        radius = self._recovery_envelope_radius()
+        if not yield_retreat.dynamic_clear(
+                trajectory, points, motion, age=self._clock_seconds()-stamp, radius=radius):
+            return False
+        for side in ('global', 'local'):
+            grid = self._fresh_recovery_grid(side)
+            grid_pose = self._recovery_pose(grid.header.frame_id) if grid is not None else None
+            if grid_pose is None:
+                return False
+            angle = grid_pose[2]-pose[2]
+            c, s = math.cos(angle), math.sin(angle)
+            def into_grid(x, y):
+                dx, dy = x-pose[0], y-pose[1]
+                return grid_pose[0]+c*dx-s*dy, grid_pose[1]+s*dx+c*dy
+            if side == 'local':
+                # Known mover cells are checked in time by dynamic_clear;
+                # retain every other lethal/unknown cell in the local map.
+                masked = SimpleNamespace(info=grid.info, data=list(grid.data))
+                info = grid.info
+                padding = info.resolution/math.sqrt(2)+0.04
+                cells = math.ceil(padding/info.resolution)
+                for point in points:
+                    gx, gy = into_grid(*point)
+                    ix = math.floor((gx-info.origin.position.x)/info.resolution)
+                    iy = math.floor((gy-info.origin.position.y)/info.resolution)
+                    for row in range(max(0, iy-cells), min(info.height, iy+cells+1)):
+                        for col in range(max(0, ix-cells), min(info.width, ix+cells+1)):
+                            index = row*info.width+col
+                            cell = (info.origin.position.x+(col+0.5)*info.resolution,
+                                    info.origin.position.y+(row+0.5)*info.resolution)
+                            if masked.data[index] == 100 and math.dist(cell, (gx, gy)) <= padding:
+                                masked.data[index] = 0
+                grid = masked
+            for _, x, y, yaw in trajectory:
+                gx, gy = into_grid(x, y)
+                if not self._grid_sweep_clear(grid, (gx, gy, yaw+angle), radius, 0.0):
+                    return False
+        age, scan = self._yield_scan_points(pose[2])
+        if age is None or age > 0.35 or scan is None:
+            return False
+        c, s = math.cos(pose[2]), math.sin(pose[2])
+        static = [(pose[0]+c*x-s*y, pose[1]+s*x+c*y) for x, y, _ in scan]
+        static = [p for p in static if not any(math.dist(p, q) <= 0.12 for q in points)]
+        return all(math.hypot(p[0]-x, p[1]-y) > radius+0.03
+                   for _, x, y, yaw in trajectory for p in static)
+
+    def _try_close_retreat(self, label, until):
+        """One 0.4 m perpendicular reverse, only after Nav2 cancellation."""
+        if (not self._yield_pause_active or getattr(self, '_retain_nav_goal_on_yield', False)
+                or getattr(self, '_cancel_requested', False)
+                or getattr(self, '_geometry_fault', False)
+                or getattr(self, '_navigation_control_fault', False)):
+            return False
+        context = self._close_retreat_cloud()
+        if context is None or self._odom is None:
+            return False
+        cloud, cloud_pose, stamp = context
+        point = obstacle_yield.sector_box(cloud[2], self._yield_config)
+        trigger = float(self.get_parameter('yield_close_retreat_trigger_m').value)
+        if (not math.isfinite(trigger) or not 0.0 < trigger <= self._yield_config.simple_radius_m
+                or point is None or obstacle_yield.simple_sector(*point, self._yield_config) != 'front'
+                or math.hypot(*point) > trigger+1e-9):
+            return False
+        c, s = math.cos(cloud_pose[2]), math.sin(cloud_pose[2])
+        world = (cloud_pose[0]+c*point[0]-s*point[1], cloud_pose[1]+s*point[0]+c*point[1])
+        motion = self._close_retreat_tracker.motion_at(world, max(stamp, self._clock_seconds()))
+        if motion is None:
+            self.get_logger().warning('Close mover retreat: awaiting three consistent motion frames.',
+                                      throttle_duration_sec=1.0)
+            return False
+        if motion.identity in self._close_retreat_used:
+            return False
+        twist = self._odom.twist.twist
+        if abs(twist.linear.x) > 0.03 or abs(twist.angular.z) > 0.05:
+            return False
+        pose = self._recovery_pose('odom')
+        distance = float(self.get_parameter('yield_close_retreat_distance_m').value)
+        speed = float(self.get_parameter('yield_close_retreat_speed_mps').value)
+        timeout = float(self.get_parameter('yield_close_retreat_timeout_sec').value)
+        if (pose is None or not all(math.isfinite(v) for v in (distance, speed, timeout))
+                or not 0.0 < distance <= 0.6 or not 0.0 < speed <= 0.15 or timeout <= 0.0):
+            return False
+        self._close_retreat_used.add(motion.identity)
+        deadline = min(until, time.monotonic()+timeout)
+        plan = next((p for p in yield_retreat.candidates(pose, motion, distance)
+                     if yield_retreat.samples(pose, p, speed)[-1][0] < deadline-time.monotonic()
+                     and self._close_retreat_clear(pose, p, motion, speed)), None)
+        if plan is None:
+            self.get_logger().warning(f'{label}: close mover retreat refused: no verified perpendicular path.')
+            return False
+        self.get_logger().warning(
+            f'{label}: close mover retreat: range={math.hypot(*point):.2f} m, '
+            f'velocity=({motion.vx:+.2f},{motion.vy:+.2f}) m/s, '
+            f'reverse {distance:.2f} m along ({plan.ux:+.2f},{plan.uy:+.2f}) in odom.')
+        start = pose
+        travelled = 0.0
+        reason = 'time budget'
+        try:
+            while rclpy.ok() and time.monotonic() < deadline:
+                if getattr(self, '_cancel_requested', False):
+                    reason = 'cancelled'
+                    break
+                pose = self._recovery_pose('odom')
+                if pose is None:
+                    reason = 'stale pose'
+                    break
+                dx, dy = pose[0]-start[0], pose[1]-start[1]
+                travelled = dx*plan.ux+dy*plan.uy
+                if travelled < -0.05 or abs(dx*plan.uy-dy*plan.ux) > 0.08:
+                    reason = 'unexpected motion'
+                    break
+                if travelled >= distance-0.005:
+                    reason = 'measured distance'
+                    break
+                context = self._close_retreat_cloud()
+                motion = self._close_retreat_tracker.by_id(
+                    motion.identity, max(context[2], self._clock_seconds())) if context is not None else None
+                remaining = yield_retreat.Plan(plan.ux, plan.uy, distance-travelled, plan.heading)
+                if motion is None or not self._close_retreat_clear(pose, remaining, motion, speed):
+                    reason = 'path or mover motion no longer verified'
+                    break
+                if time.monotonic() >= deadline or getattr(self, '_cancel_requested', False):
+                    reason = 'deadline or cancellation'
+                    break
+                error = yield_retreat.wrap(plan.heading-pose[2])
+                command = Twist()
+                command.angular.z = max(-0.5, min(0.5, 2.0*error))
+                if abs(error) <= 0.08:
+                    command.linear.x = -min(speed, max(0.04, 0.8*(distance-travelled)))
+                self._fine_cmd_pub.publish(command)
+                rclpy.spin_once(self, timeout_sec=min(0.05, max(0.0, deadline-time.monotonic())))
+        finally:
+            self._stop_base()
+        self.get_logger().warning(
+            f'{label}: close mover retreat measured {travelled:.3f} m; stop: {reason}.')
+        return True  # an attempt ran; re-evaluate the normal yield policy next
 
     def _mover_cloud_callback(self, msg) -> None:
         """Keep the full, stamped patrol footprint for yield decisions."""
@@ -5986,15 +6131,22 @@ class FixedJointPickPlace(Node):
                               for offset in range(0, len(msg.data), msg.point_step))
             if all(math.isfinite(x) and math.isfinite(y) for x, y in footprint):
                 self._mover_release_cloud = (time.monotonic(), msg.header.stamp, footprint)
+                tracker = getattr(self, '_close_retreat_tracker', None)
+                context = self._close_retreat_cloud() if tracker is not None else None
+                if context is not None:
+                    _, pose, stamp = context
+                    tracker.update(footprint, pose, stamp)
             else:
                 self._mover_release_cloud = None
         except Exception:                                  # noqa: BLE001
             self._mover_release_cloud = None
 
     def _mover_cloud_box(self, cloud):
-        """Nearest footprint in the swept band from an already fresh cloud."""
+        """Choose a fresh footprint, with front-stop priority in sector mode."""
         if cloud is None or not bool(self.get_parameter('yield_mover_cloud_stage').value):
             return None
+        if self._yield_config.simple_radius_m > 0.0:
+            return obstacle_yield.sector_box(cloud[2], self._yield_config)
         return obstacle_yield.cloud_box_ahead(
             cloud[2],
             band_m=float(self.get_parameter(
@@ -6416,10 +6568,7 @@ class FixedJointPickPlace(Node):
         age, points = self._yield_scan_points(yaw)
         now = time.monotonic()
         paused = getattr(self, '_yield_pause_active', False)
-        close_m = min(self._yield_config.simple_radius_m,
-                      self._yield_config.simple_radius_commit_m)
         cloud = self._fresh_yield_path_cloud(now) if self._yield_config.enabled else None
-        cloud_near = not watch and close_m > 0.0 and self._yield_cloud_near(cloud, close_m)
         if getattr(self, '_yield_trace_writer', None) is not None:
             try:
                 self._yield_trace_capture(age, points, None, None, None, None,
@@ -6428,6 +6577,8 @@ class FixedJointPickPlace(Node):
                 pass
         if (points is None or age is None or not self._yield_config.enabled
                 or age > self._yield_config.track_timeout_sec
+                or (self._yield_config.simple_radius_m > 0.0
+                    and self._yield_latched and cloud is None)
                 or not all(math.isfinite(v) for v in (base_x, base_y, yaw))):
             if watch:
                 # The arc cannot be confirmed without a scan, and "no new
@@ -6439,17 +6590,14 @@ class FixedJointPickPlace(Node):
             # evidence. Once the budget is spent, an active hold fails closed.
             elapsed = (time.monotonic() - self._yield_wait_since
                        if self._yield_wait_since is not None else 0.0)
-            if cloud_near:
-                self._yield_close_path_hold = True
-            close_hold = getattr(self, '_yield_close_path_hold', False)
-            if self._yield_config.enabled and (close_hold or (
-                    self._yield_latched and (elapsed < self._yield_config.wait_budget_sec or paused))):
+            if (self._yield_config.enabled and self._yield_latched
+                    and (elapsed < self._yield_config.wait_budget_sec or paused)):
                 reason = (obstacle_yield.REASON_WAIT_EXPIRED
                           if elapsed >= self._yield_config.wait_budget_sec
                           else obstacle_yield.REASON_WAIT)
                 decision = obstacle_yield.YieldDecision(
                     obstacle_yield.ACTION_STOP, reason,
-                    wait_elapsed_sec=elapsed, detail='awaiting fresh pose/scan')
+                    wait_elapsed_sec=elapsed, detail='awaiting fresh pose/scan/mover footprint')
             else:
                 decision = obstacle_yield.YieldDecision(
                     obstacle_yield.ACTION_GO, obstacle_yield.REASON_CLEAR,
@@ -6503,8 +6651,12 @@ class FixedJointPickPlace(Node):
         # escape never fired because no single hold lasted 20 s.
         wait_elapsed = self._yield_episode_elapsed(now)
         held_since = getattr(self, '_yield_continuous_hold_since', None)
-        cloud_box = self._mover_cloud_box(cloud) if track is None else None
-        if track is None and cloud_box is not None:
+        # In sector mode inspect ALL footprints even when a closer side mover
+        # has a valid lidar track: it must never mask a front-stop obstacle.
+        cloud_box = self._mover_cloud_box(cloud) if (
+            track is None or (self._yield_config.simple_radius_m > 0.0 and not watch)
+        ) else None
+        if cloud_box is not None:
             # A confirmed footprint without a corresponding lidar velocity
             # still participates. The observation carries the
             # patrol boxes' nominal 0.20 m/s instead of pretending it is static
@@ -6545,27 +6697,6 @@ class FixedJointPickPlace(Node):
             )
         if watch:
             return self._yield_arc_watch(obs, base_x, base_y, yaw)
-        close_observation = close_m > 0.0 and obs is not None and obs.range_m() <= close_m
-        # Don't equate loss of the obstacle observation with clearance.
-        close_check = self._yield_config.enabled and close_m > 0.0 and (
-            close_observation or cloud_near or getattr(self, '_yield_close_path_hold', False))
-        close_clear = False
-        close_detail = ''
-        if close_check:
-            clearance = self._yield_close_path_clearance(
-                now, cloud, paused, distance_to_goal_m is not None)
-            radius_param = 'loaded_robot_radius_m' if carrying else 'empty_robot_radius_m'
-            required = (float(self.get_parameter(radius_param).value)
-                        + self._yield_config.hold_release_margin_m)
-            close_clear = clearance is not None and clearance > required
-            if not close_clear:
-                close_detail = (
-                    'awaiting verifiable near path and mover footprint' if clearance is None
-                    else f'predicted near-path clearance {clearance:.2f} m (need >{required:.2f} m)')
-                self.get_logger().info(f'Yield close path blocked: {close_detail}.',
-                                       throttle_duration_sec=1.0)
-        self._yield_close_path_hold = close_check and (paused or cloud_near
-                                                       or close_observation or not close_clear)
         if (self._yield_config.enabled
                 and getattr(self._yield_config, 'approach_trial_enabled', False)
                 and self._yield_latched and obs is None
@@ -6584,15 +6715,10 @@ class FixedJointPickPlace(Node):
                 wait_elapsed_sec=wait_elapsed,
                 arc_attempts=self._yield_arc_attempts,
                 continuous_hold_sec=0.0 if held_since is None else now - held_since,
-                close_path_clear=close_clear,
             )
-        if close_check and not close_clear and (close_observation or not decision.holds):
-            decision = obstacle_yield.YieldDecision(
-                obstacle_yield.ACTION_STOP, obstacle_yield.REASON_WAIT,
-                wait_elapsed_sec=wait_elapsed, detail=close_detail)
         if (decision.action == obstacle_yield.ACTION_GO
                 and self._yield_config.simple_radius_m > 0.0
-                and paused and not close_check
+                and paused
                 and bool(self.get_parameter('yield_path_release_enabled').value)):
             clearance = self._yield_path_release_clearance(now)
             radius_param = 'loaded_robot_radius_m' if carrying else 'empty_robot_radius_m'
@@ -6672,7 +6798,9 @@ class FixedJointPickPlace(Node):
                     detail=blocked,
                 )
                 latched = True
-        if self._yield_config.enabled and decision.action != obstacle_yield.ACTION_GO:
+        if self._yield_config.enabled and (
+                decision.action != obstacle_yield.ACTION_GO
+                or decision.reason == obstacle_yield.REASON_SIDE_PASS):
             self._yield_log_decision(decision, obs)
         return decision, latched, arc_goal
 
@@ -7039,6 +7167,7 @@ class FixedJointPickPlace(Node):
         survived into the next leg would let a second obstacle inherit the first
         one's spent patience.
         """
+        self._close_retreat_used = set()
         self._yield_latched = False
         self._yield_release_from = None
         self._yield_release_since = None
@@ -7053,7 +7182,6 @@ class FixedJointPickPlace(Node):
         self._yield_arc_abort = None
         self._yield_arc_watch_speed = None
         self._yield_pause_active = False
-        self._yield_close_path_hold = False
         self._yield_path_goal = None
         self._yield_release_path = None
         self._yield_episode_since = None

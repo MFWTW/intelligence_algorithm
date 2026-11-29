@@ -26,6 +26,15 @@ def load(path):
     return module
 
 
+def hold_parameter(name):
+    return SimpleNamespace(value={
+        'yield_wait_budget_sec': 15.0,
+        'yield_band_escape_after_sec': 3.0,
+        'yield_band_escape_attempts': 2,
+        'yield_band_escape_enabled': False,
+    }[name])
+
+
 class VelocityGateTests(unittest.TestCase):
     def test_both_axes_are_zero_during_hold_and_after_release_until_fresh_input(self):
         gate = VelocityGateState(stale_sec=0.3, release_debounce_sec=0.15)
@@ -111,8 +120,9 @@ class RetainedGoalTests(unittest.TestCase):
         from test_navigation_control import module as executor
         gate_calls = []
         publishes = []
-        state = SimpleNamespace(holds=True)
+        state = SimpleNamespace(holds=True, reason='wait')
         node = SimpleNamespace(
+            get_parameter=hold_parameter,
             _command_yield_gate=lambda value, timeout=0.5: gate_calls.append(value) or True,
             _yield_decision=state,
             _yield_arc_goal=None,
@@ -121,7 +131,7 @@ class RetainedGoalTests(unittest.TestCase):
             _cached_planar_distance_to_point=lambda *args: 2.0,
             _tick_yield=lambda *args: setattr(state, 'holds', False),
             _release_nav_control=lambda *args: self.fail('normal hold cancelled goal'),
-            get_logger=lambda: SimpleNamespace(warning=lambda *a: None),
+            get_logger=lambda: SimpleNamespace(warning=lambda *a: None, info=lambda *a: None),
         )
         future = SimpleNamespace(done=lambda: False)
         with mock.patch.object(executor.rclpy, 'ok', return_value=True), \
@@ -136,8 +146,9 @@ class RetainedGoalTests(unittest.TestCase):
     def test_arc_cancels_before_releasing_dual_axis_gate(self):
         from test_navigation_control import module as executor
         sequence = []
-        state = SimpleNamespace(holds=True)
+        state = SimpleNamespace(holds=True, reason='wait')
         node = SimpleNamespace(
+            get_parameter=hold_parameter,
             _command_yield_gate=lambda value, timeout=0.5: sequence.append(('gate', value)) or True,
             _yield_decision=state, _yield_arc_goal=(1.0, 2.0),
             _yield_pause_active=False,
@@ -162,6 +173,7 @@ class YieldCancellationTests(unittest.TestCase):
         oy = executor.obstacle_yield
         node = SimpleNamespace(
             _cancel_requested=False,
+            get_parameter=hold_parameter,
             _yield_decision=oy.YieldDecision(oy.ACTION_STOP, oy.REASON_WAIT),
             _stop_base=mock.Mock(),
             _cached_planar_distance_to_point=lambda *args: 2.0,
@@ -182,6 +194,7 @@ class YieldCancellationTests(unittest.TestCase):
         calls = []
         node = SimpleNamespace(
             _cancel_requested=False,
+            get_parameter=hold_parameter,
             _yield_decision=oy.YieldDecision(oy.ACTION_STOP, oy.REASON_WAIT),
             _yield_arc_goal=None,
             _command_yield_gate=lambda value, **_: calls.append(value) or True,
@@ -205,14 +218,17 @@ class YieldCancellationTests(unittest.TestCase):
         handle = SimpleNamespace(accepted=True, get_result_async=lambda: result)
         node = SimpleNamespace(_cancel_requested=False, _release_nav_control=mock.Mock())
 
-        def send(*args):
+        def send(*args, **kwargs):
             node._cancel_requested = True
             return handle
 
         node._send_goal_tolerant = mock.Mock(side_effect=send)
         resume = executor.FixedJointPickPlace._resume_nav_goal
         self.assertIsNone(resume(node, 'warehouse B', object(), 20.0, client=object()))
-        node._release_nav_control.assert_called_once_with('warehouse B', handle, result, 5.0)
+        # Abort is checked immediately after acceptance, before subscribing to
+        # a result future; the accepted action must still be cancelled.
+        node._release_nav_control.assert_called_once_with(
+            'warehouse B', handle, None, 5.0, deadline=None)
         node._stop_base = mock.Mock()
         self.assertIsNone(resume(node, 'warehouse B', object(), 20.0, client=object()))
         node._send_goal_tolerant.assert_called_once()

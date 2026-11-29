@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Pure predictive go/cap/hold/lateral-exit decisions for a tracked box.
+"""Pure front-stop/side-pass decisions, plus the reference predictive policy.
 
-A predicted crossing conflict is capped while distant, then held near the
-base. After a finite wait, a lateral waypoint is a candidate only if both the
-box envelope and measured room permit it; otherwise control returns to Nav2.
+Competition sector mode stops for a mover within the front cone and permits
+cruise for side traffic. The executor checks all published mover footprints
+so a side obstacle cannot mask a front stop. No inner path-check radius is used.
+
+With sector mode disabled, a predicted crossing conflict is capped while
+distant, then held near the base. After a finite wait, a lateral waypoint is a
+candidate only if both the box envelope and measured room permit it; otherwise
+control returns to Nav2.
 The executor separately rejects candidates with lidar returns along the
 approach. None of these scan checks proves map/footprint clearance, and RPP's
 speed limit constrains *linear* speed but not rotate-to-heading angular speed.
-The feature is therefore OFF by default pending a controlled simulation test.
+The competition executor explicitly selects sector mode in its parameters.
 
 Movers are kinematic and never yield. A previous patrol trace had a mover
 stationary for ~110 s while the base occupied its line. This policy never
@@ -32,6 +37,7 @@ REASON_KEEPOUT = 'keepout'
 # Why the action was chosen. Purely diagnostic: these strings land in the round
 # log so a failed round can be attributed to a rule rather than to "it stopped".
 REASON_CLEAR = 'clear'
+REASON_SIDE_PASS = 'side-pass'
 REASON_PASSING = 'passing'
 REASON_ALONGSIDE = 'alongside'
 REASON_BEHIND = 'behind'
@@ -78,36 +84,15 @@ class YieldConfig:
     detection_range_m: float = 2.5
     # A tracked obstacle beyond this is somebody else's problem.
     track_range_m: float = 4.0
-    # 2026-11-25 operator rule: a single circle around the base centre. A box
-    # inside it means "wait", a box outside it means "drive on and ignore it" -
-    # no swept band, no prediction, no lane test, no arc. Those rules each
-    # answered a narrower question ("is it in my planned path") and their sum
-    # was unpredictable: measured 2026-11-25
-    # (runs/2026-11-25_1552_rule3_scandiag) a box stopped dead 0.40 m away still
-    # produced a 19.8 s hold, the carrying leg expired, and the round ended 3/5
-    # without the box ever moving again.
-    # 0.0 here is the *library* default so the band/prediction policy below stays
-    # tested as the reference implementation; the competition node declares this
-    # as 1.5 m (``yield_simple_radius_m`` in fixed_joint_pick_place.py), so the
-    # base that runs a round uses the circle.
+    # The competition policy uses front-stop and side-pass sectors within one
+    # radius. Zero retains the older band/prediction policy for comparison.
     simple_radius_m: float = 0.0
-    # Only the front half of that circle counts. A box behind the base cannot be
-    # driven into, so it must not stop the base; 2026-11-25 measured a third of
-    # the circle's stops going to boxes behind (see ``simple_radius_m``).
-    # False is the literal full circle the operator first described.
+    # False retains the explicit full-circle stop mode.
     simple_radius_front_only: bool = True
-    # Width of the cone ahead, in degrees, that counts as "in the way": the
-    # operator asked for +/-50 degrees on 2026-11-25. The front half alone
-    # stopped the base for a box at nearly 90 degrees to the side (a patrol box
-    # grazing the rim while the base drove past it), and +/-45 measured one
-    # 1.1 cm corner overlap in three rounds (runs/2026-11-25_1748_cone_m1,
-    # mover_4 at 50-60 degrees off the nose), so the cone was widened to
-    # +/-50/100. 180 restores the literal front half.
-    simple_radius_fov_deg: float = 100.0
-    # Inner path-check radius: passing a close mover requires verified path
-    # clearance regardless of bearing. 0.0 keeps the ordinary circle rule.
-    # The parameter name is retained for existing launch configurations.
-    simple_radius_commit_m: float = 0.0
+    # Total front-stop width: +/-30 degrees. Side traffic out to +/-120
+    # degrees permits cruise; there is no separate inner path-check radius.
+    simple_radius_fov_deg: float = 60.0
+    simple_side_angle_deg: float = 120.0
     # Predict at most this far ahead. The base covers 2.25 m at 1.5 m/s, but a
     # box that only clears the corridor in 6 s is still outside the base's
     # braking window: the decision can be revised every control tick.
@@ -745,6 +730,36 @@ def _clear_at_goal(decision, obs, cfg):
                          detail='inside the goal margin')
 
 
+def simple_sector(x: float, y: float, cfg: YieldConfig) -> str | None:
+    """Classify one mover footprint point; shared edges belong to the stop."""
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    if cfg.simple_radius_m <= 0.0 or math.hypot(x, y) > cfg.simple_radius_m + 1e-9:
+        return None
+    angle = abs(math.degrees(math.atan2(y, x)))
+    half_fov = (0.5 * cfg.simple_radius_fov_deg
+                if 0.0 < cfg.simple_radius_fov_deg < 180.0 else 90.0)
+    if not cfg.simple_radius_front_only or angle <= half_fov + 1e-9:
+        return 'front'
+    if angle <= min(180.0, cfg.simple_side_angle_deg) + 1e-9:
+        return 'side'
+    return None
+
+
+def sector_box(points, cfg: YieldConfig) -> tuple[float, float] | None:
+    """Select from all mover footprints, giving any front stop priority."""
+    candidates = []
+    for x, y in points:
+        sector = simple_sector(x, y, cfg)
+        if sector is not None:
+            candidates.append((0 if sector == 'front' else 1,
+                               math.hypot(x, y), x, y))
+    if not candidates:
+        return None
+    _, _, x, y = min(candidates)
+    return x, y
+
+
 def decide(
     obs: YieldObservation | None,
     cfg: YieldConfig,
@@ -752,7 +767,6 @@ def decide(
     wait_elapsed_sec: float = 0.0,
     arc_attempts: int = 0,
     continuous_hold_sec: float = 0.0,
-    close_path_clear: bool = False,
 ) -> YieldDecision:
     """Pick the yield action for the current control tick.
 
@@ -769,45 +783,29 @@ def decide(
 
     rng = obs.range_m()
     if cfg.simple_radius_m > 0.0:
-        # A close mover can cross the route from either side, particularly
-        # before a turn. Unlike the outer circle, this check ignores bearing.
-        close_m = min(cfg.simple_radius_commit_m, cfg.simple_radius_m)
-        if 0.0 < close_m and rng <= close_m:
-            return YieldDecision(
-                ACTION_GO if close_path_clear else ACTION_STOP,
-                REASON_CLEAR if close_path_clear else REASON_WAIT,
-                wait_elapsed_sec=wait_elapsed_sec,
-                detail=(f'mover at {rng:.2f} m inside the {close_m:.2f} m path-check '
-                        f'radius; near path {"verified" if close_path_clear else "not verified"}'),
-            )
-        # The outer circle still means wait for traffic in the forward cone.
-        # In the outer band the forward cone avoids stops for traffic merely
-        # grazing the side or behind us. Full-circle mode still waits in all
-        # directions when simple_radius_front_only=False.
+        sector = simple_sector(obs.box_x, obs.box_y, cfg)
         bearing_deg = math.degrees(math.atan2(obs.box_y, obs.box_x))
-        if cfg.simple_radius_front_only:
-            ahead = obs.box_x > 0.0
-            in_cone = (abs(bearing_deg) <= 0.5 * cfg.simple_radius_fov_deg
-                       if 0.0 < cfg.simple_radius_fov_deg < 180.0 else True)
-        else:
-            ahead = in_cone = True
-        if ahead and in_cone and rng <= cfg.simple_radius_m:
+        if sector == 'front':
             return YieldDecision(
                 ACTION_STOP, REASON_WAIT,
+                wait_elapsed_sec=wait_elapsed_sec,
                 detail=(f'mover at {rng:.2f} m, bearing {bearing_deg:+.0f} deg, '
                         f'inside the {cfg.simple_radius_m:.2f} m circle and the '
                         f'{cfg.simple_radius_fov_deg:.0f} deg cone ahead; '
                         'waiting for it to clear'),
             )
+        if sector == 'side':
+            return YieldDecision(
+                ACTION_GO, REASON_SIDE_PASS,
+                detail=(f'mover at {rng:.2f} m, bearing {bearing_deg:+.0f} deg '
+                        f'in the side-pass sector out to '
+                        f'{cfg.simple_side_angle_deg:.0f} deg; continuing at cruise'),
+            )
         if rng <= cfg.simple_radius_m:
-            if ahead:
-                why = (f'outside the {cfg.simple_radius_fov_deg:.0f} deg cone '
-                       f'(bearing {bearing_deg:+.0f} deg)')
-            else:
-                why = f'behind the base (x={obs.box_x:+.2f} m)'
             return YieldDecision(
                 ACTION_GO, REASON_CLEAR,
-                detail=(f'mover at {rng:.2f} m inside the circle but {why}; '
+                detail=(f'mover at {rng:.2f} m outside the sectors '
+                        f'(bearing {bearing_deg:+.0f} deg); '
                         'driving on'),
             )
         return YieldDecision(
