@@ -913,7 +913,8 @@ class PlacementSlotCountTests(unittest.TestCase):
             get_logger=lambda: SimpleNamespace(
                 info=lambda *a, **k: None, error=lambda *a, **k: None),
         )
-        for name in ('_verify_placement', '_warehouse_goal', '_double_list'):
+        for name in ('_verify_placement', '_warehouse_goal',
+                     '_warehouse_parking_points', '_double_list'):
             setattr(node, name, getattr(module.FixedJointPickPlace, name).__get__(node))
         return node
 
@@ -1518,7 +1519,8 @@ class ZoneSlotTests(unittest.TestCase):
             get_parameter=lambda name: SimpleNamespace(value=values[name]),
             get_logger=lambda: SimpleNamespace(info=lambda *a, **k: None),
         )
-        for name in ('_warehouse_goal', '_double_list'):
+        for name in ('_warehouse_goal', '_warehouse_parking_points',
+                     '_double_list'):
             setattr(node, name, getattr(module.FixedJointPickPlace, name).__get__(node))
         return node
 
@@ -4671,6 +4673,7 @@ class DependencySpecLazinessTests(unittest.TestCase):
             _arm_client=client([True]), _gripper_client=client([True]),
             _navigate_client=client([True]),
             _navigate_through_client=client([True]),
+            _compute_path_client=client([True]),
             _attach_client=client([True]),
             _detach_client=client([True]), _clear_global_client=client([True]),
             _clear_local_client=client([True]),
@@ -4686,9 +4689,9 @@ class DependencySpecLazinessTests(unittest.TestCase):
         specs = module.FixedJointPickPlace._dependency_specs(node)
         ready = {key: fn for key, _desc, fn in specs}
         self.assertEqual(sorted(ready), ['arm', 'attach', 'clear_global',
-                                         'clear_local', 'detach', 'gripper',
-                                         'navigate', 'navigate_through',
-                                         'params_global',
+                                         'clear_local', 'compute_path',
+                                         'detach', 'gripper', 'navigate',
+                                         'navigate_through', 'params_global',
                                          'params_local', 'set_state'])
         # Swap in a fresh client object, exactly as _rebuild_dependency_client
         # does, and the old one becomes unusable (as rclpy's destroy() does).

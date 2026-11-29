@@ -163,14 +163,26 @@ fixed_joint_pick_place:
     - 7.244
     - -2.483
     - -3.141593
+    warehouse_a_parking_pose_2:
+    - 6.528
+    - -2.483
+    - 0.0
     warehouse_b_pose:
     - -7.321
     - -3.018
     - -3.141593
+    warehouse_b_parking_pose_2:
+    - -8.037
+    - -3.018
+    - 0.0
     warehouse_c_pose:
     - 0.016
     - -2.702
     - -1.570796
+    warehouse_c_parking_pose_2:
+    - 0.016
+    - -3.418
+    - 1.570796
     # OFF. Tried ON for the 2026-10-13 throughput pass and reverted the same
     # evening: with the aligned approach the C-zone round looped on the approach
     # goal 47 times and failed at 0/5, and an earlier attempt at 1/5 was flung.

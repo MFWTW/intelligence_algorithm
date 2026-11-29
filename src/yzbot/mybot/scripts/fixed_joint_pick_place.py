@@ -32,7 +32,11 @@ from gazebo_msgs.srv import SetEntityState
 from geometry_msgs.msg import PoseStamped, Twist
 from linkattacher_msgs.srv import AttachLink, DetachLink
 from std_srvs.srv import Empty
-from nav2_msgs.action import NavigateThroughPoses, NavigateToPose
+from nav2_msgs.action import (
+    ComputePathThroughPoses,
+    NavigateThroughPoses,
+    NavigateToPose,
+)
 from nav2_msgs.msg import SpeedLimit
 from nav2_msgs.srv import ClearEntireCostmap
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
@@ -541,9 +545,19 @@ class FixedJointPickPlace(Node):
             'zone_slot_offsets',
             [0.0, 0.0, 0.0, 0.12, 0.0, -0.12, -0.24, 0.0],
         )
+        self._warehouse_parking_choice = None
         self.declare_parameter('warehouse_a_pose', [4.792, -10.74, 0.0])
+        self.declare_parameter(
+            'warehouse_a_parking_pose_2', [4.116, -10.74, math.pi]
+        )
         self.declare_parameter('warehouse_b_pose', [4.792, -11.74, 0.0])
+        self.declare_parameter(
+            'warehouse_b_parking_pose_2', [4.116, -11.74, math.pi]
+        )
         self.declare_parameter('warehouse_c_pose', [4.792, -12.74, 0.0])
+        self.declare_parameter(
+            'warehouse_c_parking_pose_2', [4.792, -13.458, math.pi]
+        )
         # Aligned final approach per zone (used by _navigate_to_warehouse).
         # Round16 measured 56 s of the five loaded legs - 28% of their total -
         # spent crawling and rotating inside the last 0.25 m, because the global
@@ -1296,6 +1310,11 @@ class FixedJointPickPlace(Node):
             self,
             NavigateThroughPoses,
             '/navigate_through_poses',
+        )
+        self._compute_path_client = ActionClient(
+            self,
+            ComputePathThroughPoses,
+            '/compute_path_through_poses',
         )
         self._set_state_client = self.create_client(
             SetEntityState, '/gazebo/set_entity_state'
@@ -2152,6 +2171,13 @@ class FixedJointPickPlace(Node):
                     timeout_sec=0.0
                 ),
             ),
+            (
+                'compute_path',
+                'Nav2 compute_path_through_poses action',
+                lambda: self._compute_path_client.wait_for_server(
+                    timeout_sec=0.0
+                ),
+            ),
             ('attach', '/ATTACHLINK',
              lambda: self._attach_client.service_is_ready()),
             ('detach', '/DETACHLINK',
@@ -2210,6 +2236,11 @@ class FixedJointPickPlace(Node):
             self._navigate_through_client.destroy()
             self._navigate_through_client = ActionClient(
                 self, NavigateThroughPoses, '/navigate_through_poses'
+            )
+        elif key == 'compute_path':
+            self._compute_path_client.destroy()
+            self._compute_path_client = ActionClient(
+                self, ComputePathThroughPoses, '/compute_path_through_poses'
             )
         elif key == 'attach':
             self.destroy_client(self._attach_client)
@@ -2533,18 +2564,132 @@ class FixedJointPickPlace(Node):
             float(self.get_parameter('gripper_motion_sec').value),
         )
 
+    def _warehouse_parking_points(self, warehouse: str) -> list[list[float]]:
+        warehouse = str(warehouse).strip().upper()
+        first = f'warehouse_{warehouse.lower()}_pose'
+        second = f'warehouse_{warehouse.lower()}_parking_pose_2'
+        has_parameter = getattr(self, 'has_parameter', None)
+        if (warehouse not in {'A', 'B', 'C'}
+                or (callable(has_parameter) and not has_parameter(first))):
+            raise ValueError(f'warehouse must be A, B or C; got {warehouse!r}.')
+        names = [first]
+        if callable(has_parameter) and has_parameter(second):
+            names.append(second)
+        return [self._double_list(name, 3) for name in names]
+
+    def _planned_route_length(self, parking_point, waypoints=()) -> float | None:
+        """Length of Nav2's actual global plan, without moving the robot."""
+        client = getattr(self, '_compute_path_client', None)
+        if client is None:
+            self.get_logger().error(
+                'Cannot compare warehouse parking points: planner action client '
+                'is unavailable.'
+            )
+            return None
+        timeout = float(self.get_parameter('service_timeout_sec').value)
+        if not client.wait_for_server(timeout_sec=min(2.0, timeout)):
+            self.get_logger().error(
+                'Cannot compare warehouse parking points: '
+                '/compute_path_through_poses is unavailable.'
+            )
+            return None
+
+        goal = ComputePathThroughPoses.Goal()
+        poses = [self._pose_stamped(point) for point in waypoints]
+        poses.append(self._pose_stamped(parking_point))
+        goal.goals = poses
+        goal.use_start = False
+        goal.planner_id = ''
+
+        deadline = time.monotonic() + timeout
+        send_future = client.send_goal_async(goal)
+        while rclpy.ok() and not send_future.done():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            rclpy.spin_once(self, timeout_sec=min(0.05, remaining))
+        if not send_future.done():
+            self.get_logger().warning(
+                'Warehouse parking-point plan request timed out.'
+            )
+            return None
+        handle = send_future.result()
+        if handle is None or not handle.accepted:
+            self.get_logger().warning(
+                'Warehouse parking-point plan request was rejected.'
+            )
+            return None
+
+        result_future = handle.get_result_async()
+        while rclpy.ok() and not result_future.done():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            rclpy.spin_once(self, timeout_sec=min(0.05, remaining))
+        if not result_future.done():
+            handle.cancel_goal_async()
+            self.get_logger().warning(
+                'Warehouse parking-point planner result timed out.'
+            )
+            return None
+
+        response = result_future.result()
+        status = getattr(response, 'status', None)
+        result = getattr(response, 'result', None)
+        path = getattr(result, 'path', None)
+        if ((status is not None and status != GoalStatus.STATUS_SUCCEEDED)
+                or path is None or not path.poses):
+            return None
+        return sum(
+            math.hypot(
+                second.pose.position.x - first.pose.position.x,
+                second.pose.position.y - first.pose.position.y,
+            )
+            for first, second in zip(path.poses, path.poses[1:])
+        )
+
+    def _select_warehouse_parking_point(
+        self, warehouse: str, waypoints=()
+    ) -> bool:
+        """Lock the parking point with the shorter Nav2 route for this delivery."""
+        points = self._warehouse_parking_points(warehouse)
+        costs = [self._planned_route_length(point, waypoints) for point in points]
+        reachable = [
+            (cost, index) for index, cost in enumerate(costs)
+            if cost is not None and math.isfinite(cost)
+        ]
+        if not reachable:
+            self.get_logger().error(
+                f'warehouse {warehouse}: neither parking point has a valid '
+                'Nav2 route.'
+            )
+            return False
+        cost, index = min(reachable)
+        self._warehouse_parking_choice = (
+            warehouse, index, list(points[index])
+        )
+        self.get_logger().info(
+            f'warehouse {warehouse}: selected parking point {index + 1}; '
+            'route lengths '
+            + ', '.join(
+                f'{number + 1}=' + (
+                    'unreachable' if point_cost is None
+                    else f'{point_cost:.2f} m'
+                )
+                for number, point_cost in enumerate(costs)
+            )
+        )
+        return True
+
     def _warehouse_goal(self) -> tuple[str, list[float]]:
         warehouse = str(self.get_parameter('warehouse').value).strip().upper()
-        parameter_names = {
-            'A': 'warehouse_a_pose',
-            'B': 'warehouse_b_pose',
-            'C': 'warehouse_c_pose',
-        }
-        if warehouse not in parameter_names:
-            raise ValueError(
-                f'warehouse must be A, B or C; got {warehouse!r}.'
-            )
-        goal = list(self._double_list(parameter_names[warehouse], 3))
+        points = self._warehouse_parking_points(warehouse)
+        choice = getattr(self, '_warehouse_parking_choice', None)
+        if choice is not None and choice[0] == warehouse:
+            _, _, selected_goal = choice
+            goal = list(selected_goal)
+        else:
+            goal = list(points[0])
         offsets = [float(v) for v in self.get_parameter('zone_slot_offsets').value]
         if len(offsets) >= 2:
             slots = [offsets[i:i + 2] for i in range(0, len(offsets) - 1, 2)]
@@ -7596,10 +7741,25 @@ class FixedJointPickPlace(Node):
             return False
         if not self._clear_costmaps():
             return False
-        warehouse, values = self._warehouse_goal()
+        # Re-select from the pose after pickup using the actual Nav2 route, then
+        # freeze that choice for this delivery.
+        warehouse = str(self.get_parameter('warehouse').value).strip().upper()
         cube = str(self.get_parameter('cube_name').value).strip()
         zone = warehouse.lower()
         waypoints = self._detour_waypoints(cube, zone)
+        selection_waypoints = list(waypoints)
+        if bool(self.get_parameter('use_aligned_warehouse_approach').value):
+            selection_waypoints.append(
+                self._double_list(
+                    f'warehouse_{warehouse.lower()}_approach_pose', 3
+                )
+            )
+        self._warehouse_parking_choice = None
+        if not self._select_warehouse_parking_point(
+            warehouse, selection_waypoints
+        ):
+            return False
+        warehouse, values = self._warehouse_goal()
         if waypoints and bool(self.get_parameter('use_continuous_detour').value):
             # ONE goal for the whole detour: Nav2 plans a single path through
             # every waypoint and the leg's own target, so the base follows the
@@ -8638,6 +8798,7 @@ class FixedJointPickPlace(Node):
                 RclpyParameter('warehouse', RclpyParameter.Type.STRING, zone),
             ]
         )
+        self._warehouse_parking_choice = None
         # A detection from the previous object must never leak into this one.
         self._visual_detection = None
         self._visual_detection_time = 0.0
