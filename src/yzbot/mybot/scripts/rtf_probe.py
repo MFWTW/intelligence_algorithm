@@ -95,7 +95,7 @@ def main(argv=None) -> int:
 
     if rtf < 0.6:
         print('\n实时率偏低，按收益排序检查：')
-        print('  1. 是否带了 Gazebo GUI：gui:=false，可视化改用 Foxglove（见 FOXGLOVE.md）')
+        print('  1. 是否带了 Gazebo GUI：gui:=false，可视化改用 Foxglove（见 README.md）')
         print('  2. 是否有上一次 launch 残留的 Nav2 节点：pgrep -c -f nav2_ 应为 1 组')
         print('  3. 传感器频率：相机 10 Hz / 雷达 10 Hz 已够用（本仓库已调好）')
         print('  4. 跑之前 ros2 run mybot reset_dds_cache.sh')

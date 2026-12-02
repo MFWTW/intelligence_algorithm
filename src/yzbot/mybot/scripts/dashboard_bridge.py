@@ -124,7 +124,7 @@ class DashboardBridge(Node):
         self.create_timer(2.0, self._republish)
         self.get_logger().info(
             'Dashboard bridge ready: /competition/dashboard/* for the scoring '
-            'layout (see FOXGLOVE.md).'
+            'layout (see README.md).'
         )
 
     # ------------------------------------------------------------- helpers

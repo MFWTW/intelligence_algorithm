@@ -10,8 +10,7 @@
 - Nav2
 - MoveIt 2
 
-**新机器请先看 [`DEPENDENCIES.md`](DEPENDENCIES.md)**：里面有实测版本基线、
-一键安装命令、每个依赖的用途，以及「哪些不用装」。对应的清单文件是
+新机器所需依赖见清单文件：
 [`requirements-ros.txt`](requirements-ros.txt)（apt / ROS 包）和
 [`requirements.txt`](requirements.txt)（pip 的 Python 库）。
 
@@ -27,7 +26,7 @@
 
 ```bash
 cd ~/dev_ws
-# 依赖没装齐时先补（详见 DEPENDENCIES.md）
+# 依赖没装齐时先按清单补齐
 #   grep -vE '^\s*(#|$)' requirements-ros.txt | xargs sudo apt install -y
 #   python3 -m pip install -r requirements.txt
 # 或者用 rosdep 自动推导：
@@ -198,7 +197,7 @@ cp "$(ros2 pkg prefix mybot)/share/mybot/config/foxglove/competition_dashboard_l
 | `competition_layout.json` | 九宫格：原始题目、大模型回复、结构化任务、进度、异常、状态迁移、3D、视觉画面、日志 |
 | `competition_indicators_layout.json` | 指标为主的全量话题版 |
 
-详见 [`FOXGLOVE.md`](FOXGLOVE.md)。**面板只有在仿真运行时才有数据**，不跑就是空的。
+**面板只有在仿真运行时才有数据**，不跑就是空的。
 
 ### 第 7 步：判断这一轮是否成功
 
@@ -545,8 +544,6 @@ localhost 直接互通），再导入仓库里的布局文件。**三个布局�
 ros2 launch mybot foxglove_bridge.launch.py
 ```
 
-安装、面板清单、双机位端口放行和排错见 [`FOXGLOVE.md`](FOXGLOVE.md)。
-
 ## 性能：墙钟时间的瓶颈是仿真实时率（RTF），不是导航参数
 
 赛题按墙钟计时，而 Gazebo 在这台 WSL 机器上跑不满实时。实测：
@@ -590,7 +587,7 @@ ros2 run mybot rtf_probe.py          # 打印 RTF + 机器人墙钟/仿真速度
 > ```
 
 更快的做法：`gui:=false` 跑仿真（Gazebo GUI 会把场景再渲染一遍），可视化用 Foxglove
-（见 [`FOXGLOVE.md`](FOXGLOVE.md)），需要录制时录 Foxglove 的 3D 面板而不是 Gazebo 窗口。
+，需要录制时录 Foxglove 的 3D 面板而不是 Gazebo 窗口。
 
 ## 故障排查：动作目标响应超时 / 节点互相发现不到
 
@@ -662,5 +659,3 @@ grep -oE "worlds/[a-z_0-9]+\.world" run_logs/<目录>/sim.log | sort -u
 **③ 改了配置却"不生效"，先怀疑 launch 覆盖。** `mapping_rule` 就发生过：launch 参数
 默认值被硬编码，而 launch 总会传参，于是静默压过 YAML。**判断方法**：看节点启动时
 打印的实际生效值（如 `映射规则 N 生效`），而不是看你改了哪个文件。
-
-更详细的开发计划见 [`比赛后续开发任务清单.md`](比赛后续开发任务清单.md)。

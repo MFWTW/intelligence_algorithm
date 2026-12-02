@@ -106,7 +106,7 @@ ros-humble-image-view
 ### 7. 比赛可视化：Foxglove 状态面板 --------------------------
 # foxglove_bridge 在 8765 端口起 WebSocket，Windows 上的 Foxglove 桌面版
 # 连 ws://localhost:8765（WSL mirrored 网络模式下 localhost 直接互通）。
-# 用法见 FOXGLOVE.md；competition_bringup.launch.py 的 foxglove:= 参数用它。
+# 用法见 README.md 的 Foxglove 状态面板说明；competition_bringup.launch.py 的 foxglove:= 参数用它。
 ros-humble-foxglove-bridge
 # [可选] 只在需要 rosbridge 协议（例如 coStudio）时才装
 # ros-humble-rosbridge-suite

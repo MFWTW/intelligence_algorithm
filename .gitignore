@@ -43,3 +43,8 @@ core.*
 # Local analysis reports and optional diagnostic helpers
 /analysis/
 /tools/
+
+# Local reference documents excluded from GitHub
+/DEPENDENCIES.md
+/FOXGLOVE.md
+/比赛后续开发任务清单.md
