@@ -39,3 +39,7 @@ env/
 /Readme.txt
 core
 core.*
+
+# Local analysis reports and optional diagnostic helpers
+/analysis/
+/tools/
