@@ -392,29 +392,34 @@ class MovingObstacleTests(unittest.TestCase):
         return module
 
     def test_default_patrols_parse(self):
-        """Pin the three lanes the operator drew on 2026-11-16.
-
-        The picture was calibrated against the 1 m floor grid and the three zone
-        plates (0.25 px residual); each drawn line was then trimmed and slid in
-        the static map until the whole run had >=0.35 m clearance from an
-        occupied cell. These numbers are that result - changing them silently
-        would move obstacles into walls.
-        """
+        """Keep the four reference lanes axis-aligned and clear of walls."""
         movers = self.module()
         patrols = movers.parse_patrols(movers.DEFAULT_PATROLS)
         self.assertEqual([p[0] for p in patrols],
                          ['mover_1', 'mover_2', 'mover_3', 'mover_4'])
         expected = {
-            'mover_1': (-11.60, -1.43, -12.42, -4.07),
-            'mover_2': (-2.90, -5.13, 3.19, -5.79),
-            'mover_3': (12.47, -4.00, 12.58, -7.30),
-            'mover_4': (-2.50, 0.80, 0.95, 1.00),
+            'mover_1': (-11.60, -1.45, -11.60, -4.05),
+            'mover_2': (-2.90, -5.90, 3.25, -5.90),
+            'mover_3': (12.50, -4.00, 12.50, -7.30),
+            'mover_4': (-2.50, 1.00, 0.95, 1.00),
         }
         for name, x0, y0, x1, y1, speed, _kin in patrols:
             self.assertEqual(speed, 0.20, name)
             for got, want in zip((x0, y0, x1, y1), expected[name]):
                 self.assertAlmostEqual(got, want, places=2, msg=name)
             self.assertGreater(math.hypot(x1 - x0, y1 - y0), 2.5, name)
+            vertical = name in ('mover_1', 'mover_3')
+            self.assertEqual(x0 == x1, vertical, name)
+            self.assertEqual(y0 == y1, not vertical, name)
+            # Exercise both reversals: the fixed coordinate must never drift.
+            patrol = movers._Patrol(name, x0, y0, x1, y1, speed)
+            directions = set()
+            for _ in range(math.ceil(2.0 * patrol.length / speed / 0.1)):
+                patrol.advance(0.1)
+                directions.add(patrol.direction)
+                self.assertEqual(patrol.x if vertical else patrol.y,
+                                 x0 if vertical else y0, name)
+            self.assertEqual(directions, {-1.0, 1.0}, name)
 
         # The lanes must stay clear of the walls on the shipping map: a 0.22 m
         # box is drawn inside the costmaps and must never straddle a wall.
